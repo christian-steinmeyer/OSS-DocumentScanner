@@ -13,7 +13,7 @@
     import { closeModal, navigate } from '@shared/utils/svelte/ui';
     import { createAutoScanHandler, createQRCodeCallback } from 'plugin-nativeprocessor';
     import { CropView } from 'plugin-nativeprocessor/CropView';
-    import { onDestroy, onMount } from 'svelte';
+    import { onDestroy, onMount, tick } from 'svelte';
     import { writable } from 'svelte/store';
     import { lc } from '~/helpers/locale';
     import { DocFolder, OCRDocument, PageData } from '~/models/OCRDocument';
@@ -36,11 +36,13 @@
         getImageExportSettings
     } from '~/utils/constants';
     import { ZOOM_SLIDER_STEPS, clampZoom, percentToZoom, zoomToPercent } from '~/utils/cameraZoom';
+    import CameraReview from './CameraReview.svelte';
+    import { acceptCapture, cameraModes, defaultCameraMode } from '~/utils/cameraDraft';
     import { appIcon } from '~/utils/appIcons';
     import { toSurfaceRotation } from '~/utils/cameraOrientation';
     import { counterRotate } from '~/utils/svelte/actions';
     import { recycleImages } from '~/utils/images';
-    import { confirmGoBack, goToDocumentAfterScan, hideLoading, onBackButton, processCameraImage, requestCameraPermission, showLoading, showSettings } from '~/utils/ui';
+    import { goToDocumentAfterScan, hideLoading, onBackButton, processCameraImage, requestCameraPermission, showLoading, showSettings } from '~/utils/ui';
     import { checkAvailableStorage } from '~/utils/utils';
     import { colors, orientationDegrees, shouldListenForSensorOrientation, startOnCam, windowInset } from '~/variables';
 </script>
@@ -66,6 +68,8 @@
     });
     $: ({ aspectRatio, pictureSize, stretch, viewsize } = $cameraOptionsStore);
 
+    export let modalCamera = false;
+    export let pagesToAdd: PageData[] = [];
     export let document: OCRDocument = null;
     export let QRCodeOnly = false;
     export let onlyForOCR = false;
@@ -78,13 +82,21 @@
     let zoom = 1;
     let torchEnabled = false;
     let torchSuspended = false;
-    let batchMode = !onlyForOCR && ApplicationSettings.getBoolean('batchMode', false);
+    const rootCamera = startOnCam && !document && !modalCamera && !onlyForOCR && !QRCodeOnly && !onClose;
+    let mode = defaultCameraMode();
+    let reviewing = false;
+    let editing = false;
+    let confirming = false;
+    let reviewIndex = 0;
+    let retake = -1;
+    let saveCalled = false;
+    $: batchMode = mode === 'multi_page';
+    $: trackPageTurns = batchMode && !onlyForOCR && !onClose;
     const imageExportSettings = getImageExportSettings();
     const compressQuality = imageExportSettings.imageQuality;
-    $: ApplicationSettings.setBoolean('batchMode', batchMode);
 
     async function showDocumentsList() {
-        if (startOnCam) {
+        if (rootCamera) {
             if (CARD_APP) {
                 const CardsList = (await import('~/components/list/CardsList.svelte')).default;
                 return navigate({ page: CardsList });
@@ -130,7 +142,7 @@
         }
     }
 
-    async function processAndAddImage(image: string | UIImage, autoScan = false, onlyForOCR = false) {
+    async function processAndAddImage(image: string | UIImage, captured: PageData[], autoScan = false, onlyForOCR = false) {
         let imageSource: ImageSource;
         try {
             showLoading(lc('computing'));
@@ -154,7 +166,9 @@
                 autoScan,
                 onBeforeModalImport: () => (torchSuspended = true),
                 onAfterModalImport: () => (torchSuspended = false),
-                pagesToAdd
+                separateCrops: !onlyForOCR && !onClose,
+                singlePage: !onlyForOCR && !onClose && (mode === 'single_page' || retake >= 0),
+                pagesToAdd: captured
             });
         } finally {
             if (imageSource) {
@@ -180,17 +194,18 @@
     }
     const CAPTURE_TIMEOUT = 10000;
     async function takePicture(autoScan = false) {
+        if (takingPicture || !cameraOpened || !previewStarted || reviewing || confirming || saveCalled) return;
+        if (!batchMode && pagesToAdd.length && retake < 0 && !onClose) return;
         let captureTimer: ReturnType<typeof setTimeout>;
         try {
             DEV_LOG && console.log('takePicture', takingPicture, cameraOpened);
-            if (takingPicture || !cameraOpened) {
-                return;
-            }
             if (!checkAvailableStorage(49999872 /* ~47 MB */)) {
                 throw new SilentError(lc('not_enough_space'));
             }
             takingPicture = true;
-            if (autoScanHandler) {
+            // Both native handlers suppress a completed quad until it moves or disappears.
+            // Disabling clears that history and makes a stationary page eligible again.
+            if (!trackPageTurns) {
                 setAutoScanEnabled(false);
             }
             DEV_LOG && console.log('takePicture', autoScan, actualFlashMode, pictureSize);
@@ -215,17 +230,26 @@
                     captureTimer = setTimeout(() => reject(new Error(lc('capture_timeout'))), CAPTURE_TIMEOUT);
                 })
             ]).finally(() => clearTimeout(captureTimer));
-            const didAdd = await processAndAddImage(image, autoScan, onlyForOCR);
+            const captured: PageData[] = [];
+            const didAdd = await processAndAddImage(image, captured, autoScan, onlyForOCR);
             DEV_LOG && console.log('takePicture got image', batchMode, !!image, !!didAdd, Date.now() - start, 'ms');
             if (didAdd) {
                 if (onlyForOCR) {
                     return closeModal(didAdd);
                 }
-                if (batchMode) {
-                    // processCameraImage pushed the page: notify
-                    pagesToAdd = pagesToAdd;
+                if (!captured.length) return;
+                if (onClose) {
+                    // The separate scan-to-PDF activity supplies its own completion action.
+                    pagesToAdd = [...pagesToAdd, ...captured];
+                    await tick();
+                    if (!batchMode) await saveCurrentDocument();
                 } else {
-                    await saveCurrentDocument();
+                    const next = acceptCapture(pagesToAdd, captured, mode, retake);
+                    pagesToAdd = pagesToAdd;
+                    reviewIndex = retake >= 0 ? retake : pagesToAdd.length - 1;
+                    retake = -1;
+                    if (next === 'save') await saveCurrentDocument();
+                    if (next === 'review') openReview();
                 }
             }
             DEV_LOG && console.log('takePicture done', didAdd);
@@ -242,7 +266,7 @@
             }
         } finally {
             takingPicture = false;
-            if (autoScanHandler) {
+            if (autoScanHandler && !trackPageTurns) {
                 setAutoScanEnabled(true);
             }
             if (!previewStarted) {
@@ -290,6 +314,7 @@
 
     let isVisible = false;
     function onNavigatedTo() {
+        if (!takingPicture && !pagesToAdd.length) mode = defaultCameraMode();
         DEV_LOG && console.log('Camera', 'onNavigatedTo');
         isVisible = true;
         (async () => {
@@ -299,19 +324,13 @@
             } catch (error) {
                 console.error(error, error.stack);
             }
-            torchSuspended = false;
+            torchSuspended = reviewing;
         })();
     }
     function onNavigatedFrom() {
         DEV_LOG && console.log('Camera', 'onNavigatedFrom');
         isVisible = false;
         torchSuspended = true;
-        if (!startOnCam && document) {
-            // we need to clear the current document which was not saved
-            //especially memory images
-            document.removeFromDisk();
-            document = null;
-        }
         stopPreview();
     }
     let previewStarted = false;
@@ -335,7 +354,8 @@
         DEV_LOG && console.log('stopPreview', force, previewStarted, takingPicture);
         if (force || previewStarted) {
             previewStarted = false;
-            setAutoScanEnabled(false);
+            // A fullscreen crop can pause preview. Preserve the same tracked page on return.
+            if (!trackPageTurns || (!takingPicture && !pagesToAdd.length)) setAutoScanEnabled(false);
             cameraView?.nativeView.stopPreview();
             if (cropView?.nativeView) {
                 cropView.nativeView.quads = null;
@@ -353,68 +373,78 @@
             startPreview();
         }
     }
-    let saveCalled = false;
+    function openReview() {
+        retake = -1;
+        reviewing = true;
+        torchSuspended = true;
+    }
+
+    function returnToCamera(replace = false) {
+        if (editing || saveCalled || confirming) return;
+        retake = replace ? reviewIndex : -1;
+        reviewing = false;
+        torchSuspended = false;
+    }
+
+    function resetDraft() {
+        reviewing = false;
+        torchSuspended = false;
+        pagesToAdd = [];
+        reviewIndex = 0;
+        retake = -1;
+        mode = defaultCameraMode();
+    }
+
     export let saveCurrentDocument = async () => {
-        if (saveCalled) {
-            return;
-        }
+        if (saveCalled || editing || confirming || !pagesToAdd.length) return;
+        if (!reviewing && (mode !== 'quick_single_page' || document)) return;
         saveCalled = true;
-        let theDocument = document;
-        const newDocument = !theDocument;
         try {
-            DEV_LOG && console.log('saveCurrentDocument', newDocument, !!theDocument);
-            if (!theDocument) {
-                theDocument = document = await OCRDocument.createDocument(pagesToAdd, folder);
-                DEV_LOG && console.log('saveCurrentDocument document created', newDocument, !!theDocument);
-                if (startOnCam) {
-                    await goToDocumentAfterScan(theDocument);
-                } else {
-                    // we should already be in edit so closing should go back there
-                }
-            } else {
-                await theDocument.addPages(pagesToAdd);
-                await theDocument.save({}, false);
-            }
-            DEV_LOG && console.log('saveCurrentDocument done ', startOnCam, newDocument, !!theDocument);
-            if (theDocument) {
-                if (!startOnCam) {
-                    DEV_LOG && console.log('closing cameral modal ', !!theDocument);
-                    closeModal(theDocument);
-                } else {
-                    // clear
-                    pagesToAdd = [];
-                    document = null;
-                    saveCalled = false;
-                }
-            }
+            const saved = await OCRDocument.saveCameraDraft(pagesToAdd, document, folder);
+            resetDraft();
+            if (rootCamera) await goToDocumentAfterScan(saved);
+            else closeModal(saved);
         } catch (error) {
+            await hideLoading();
+            if (pagesToAdd.length) openReview();
             showError(error);
+        } finally {
+            saveCalled = false;
         }
     };
 
-    function onGoBack() {
-        if (PRODUCTION && pagesToAdd.length > 0) {
-            confirmGoBack({ message: lc('sure_cancel_import'), onGoBack: closeModal });
-        } else {
-            if (onClose) {
-                onClose();
-            } else {
-                closeModal(undefined);
-            }
+    function finishScanning() {
+        if (takingPicture || reviewing || saveCalled || confirming || !pagesToAdd.length) return;
+        if (onClose) return saveCurrentDocument();
+        openReview();
+    }
+
+    async function cancelScan() {
+        if (takingPicture || editing || saveCalled || confirming) return;
+        confirming = true;
+        try {
+            if (pagesToAdd.length && !(await confirm({ message: lc('discard_scan') }))) return;
+            resetDraft();
+            if (onClose) onClose();
+            else if (!rootCamera) closeModal(undefined);
+        } finally {
+            confirming = false;
         }
+    }
+
+    function onGoBack() {
+        if (reviewing) returnToCamera();
+        else if (retake >= 0 && !takingPicture) openReview();
+        else cancelScan();
     }
 
     const onAndroidBackButton = (data: AndroidActivityBackPressedEventData) =>
         onBackButton(page?.nativeView, () => {
-            if (!startOnCam && takingPicture) {
-                data.cancel = true;
-            } else if (pagesToAdd.length > 0) {
+            if (takingPicture || saveCalled || pagesToAdd.length) {
                 data.cancel = true;
                 onGoBack();
             }
         });
-
-    export let pagesToAdd: PageData[] = [];
 
     $: nbPages = pagesToAdd.length;
     $: lastPage = pagesToAdd[nbPages - 1];
@@ -492,12 +522,11 @@
         if (value) {
             const newAutoScanHandler = createAutoScanHandler(nCropView, (result) => {
                 DEV_LOG && console.log('onAutoScan', result);
-                // TODO: safeguard though should never happen
-                if (!saveCalled && cameraOpened && previewStarted && cameraView?.nativeView && autoScanHandler && autoScanHandler.enabled) {
+                if (autoScanHandler === newAutoScanHandler && autoScanHandler.enabled && cameraView?.nativeView) {
                     takePicture(true);
                 }
             });
-            setNativeProperty(newAutoScanHandler, 'distanceThreshod', ApplicationSettings.getNumber('autoScan_distanceThreshold', AUTO_SCAN_DISTANCETHRESHOLD));
+            setNativeProperty(newAutoScanHandler, __IOS__ ? 'distanceThreshold' : 'distanceThreshod', ApplicationSettings.getNumber('autoScan_distanceThreshold', AUTO_SCAN_DISTANCETHRESHOLD));
             setNativeProperty(newAutoScanHandler, 'autoScanDuration', ApplicationSettings.getNumber('autoScan_autoScanDuration', AUTO_SCAN_DURATION));
             setNativeProperty(newAutoScanHandler, 'preAutoScanDelay', ApplicationSettings.getNumber('autoScan_preAutoScanDelay', AUTO_SCAN_DELAY));
             autoScanHandler = newAutoScanHandler;
@@ -578,13 +607,18 @@
     const activeButtonVariant = __IOS__ ? 'prominentGlass' : 'contained';
     const FLASH_ICON_IDS = ['flash_off', 'flash_on', 'flash_auto'];
 
-    let batchMessage: string = null;
-    let batchMessageTimeout: ReturnType<typeof setTimeout>;
-    function toggleBatchMode() {
-        batchMode = !batchMode;
-        batchMessage = `${lc('batch_mode')}: ${batchMode ? lc('on') : lc('off')}`;
-        clearTimeout(batchMessageTimeout);
-        batchMessageTimeout = setTimeout(() => (batchMessage = null), 1500);
+    function showModes(event: EventData) {
+        if (takingPicture || saveCalled || pagesToAdd.length) return;
+        showMenu({
+            anchor: event.object as View,
+            items: cameraModes(!!document || !!onClose).map((value) => ({
+                title: lc(value),
+                checked: mode === value,
+                onSelect: () => {
+                    if (!takingPicture && !pagesToAdd.length) mode = value;
+                }
+            }))
+        });
     }
 
     function showFlashMenu(event: EventData) {
@@ -706,7 +740,7 @@
         </absolutelayout>
 
         <gridlayout columns="auto,*,auto" marginLeft={12} marginRight={12} marginTop={8} android:marginTop={8 + $windowInset.top}>
-            {#if !startOnCam}
+            {#if !rootCamera || nbPages}
                 <uibutton
                     class="overlayIconButton"
                     accessibilityLabel={lc('close')}
@@ -743,83 +777,65 @@
                     use:counterRotate />
                 <uibutton
                     class="overlayIconButton"
-                    accessibilityLabel={startOnCam ? lc('more_options') : lc('camera_settings')}
+                    accessibilityLabel={rootCamera ? lc('more_options') : lc('camera_settings')}
                     color="white"
                     height={44}
-                    isEnabled={startOnCam || cameraOpened}
+                    isEnabled={rootCamera || cameraOpened}
                     margin={4}
                     variant={overlayButtonVariant}
                     width={44}
-                    {...{ src: appIcon(startOnCam ? (__IOS__ ? 'more' : 'settings') : 'tune') }}
-                    on:tap={startOnCam ? showMoreMenu : showCameraSettings}
+                    {...{ src: appIcon(rootCamera ? (__IOS__ ? 'more' : 'settings') : 'tune') }}
+                    on:tap={rootCamera ? showMoreMenu : showCameraSettings}
                     use:counterRotate />
             </stacklayout>
         </gridlayout>
 
-        <gridlayout
-            columns="{zoomThumbStars}*,40,{ZOOM_THUMB_STEPS - zoomThumbStars}*"
-            horizontalAlignment="center"
-            marginBottom={5}
-            row={1}
-            verticalAlignment="bottom"
-            visibility={(maxZoom !== 1 || minZoom !== 1) && maxZoom !== minZoom ? 'visible' : 'collapsed'}
-            width="70%">
-            <slider
-                colSpan={3}
-                maxValue={ZOOM_SLIDER_STEPS}
-                minValue={0}
-                thumbColor="transparent"
-                trackBackgroundColor={colorBackground}
-                value={zoomToPercent(zoom, minZoom, maxZoom)}
-                on:valueChange={onZoomValue} />
-            <label
-                backgroundColor={colorBackground}
-                borderColor={colorOutlineVariant}
-                borderRadius={20}
-                borderWidth={1}
-                col={1}
-                color={colorOnBackground}
-                fontSize={13}
-                height={40}
-                isUserInteractionEnabled={false}
-                text={Math.round(floatZoom * 10) / 10 + 'x'}
-                textAlignment="center"
-                verticalTextAlignment="center"
-                width={40}
-                use:counterRotate />
-        </gridlayout>
-
-        <label
-            backgroundColor="#99000000"
-            borderRadius={16}
-            color="white"
-            fontSize={14}
-            horizontalAlignment="center"
-            isUserInteractionEnabled={false}
-            marginBottom={60}
-            padding="6 14"
-            row={1}
-            text={batchMessage}
-            verticalAlignment="bottom"
-            visibility={batchMessage ? 'visible' : 'collapsed'}
-            use:counterRotate />
+        <stacklayout row={1} verticalAlignment="bottom">
+            {#if !onlyForOCR && !QRCodeOnly}
+                <stacklayout backgroundColor="#AA000000" borderRadius={18} horizontalAlignment="center" marginBottom={8}>
+                    {#if nbPages}
+                        <label color="white" marginTop={6} text={retake >= 0 ? lc('retake') : lc(mode)} textAlignment="center" />
+                        <uibutton color="white" text={lc(batchMode && retake < 0 ? 'finish_scanning' : 'review_scan')} variant="text" on:tap={finishScanning} />
+                    {:else}
+                        <uibutton color="white" text={lc(mode) + ' ▾'} variant="text" on:tap={showModes} />
+                    {/if}
+                </stacklayout>
+            {/if}
+            <gridlayout
+                columns="{zoomThumbStars}*,40,{ZOOM_THUMB_STEPS - zoomThumbStars}*"
+                horizontalAlignment="center"
+                marginBottom={5}
+                visibility={(maxZoom !== 1 || minZoom !== 1) && maxZoom !== minZoom ? 'visible' : 'collapsed'}
+                width="70%">
+                <slider
+                    colSpan={3}
+                    maxValue={ZOOM_SLIDER_STEPS}
+                    minValue={0}
+                    thumbColor="transparent"
+                    trackBackgroundColor={colorBackground}
+                    value={zoomToPercent(zoom, minZoom, maxZoom)}
+                    on:valueChange={onZoomValue} />
+                <label
+                    backgroundColor={colorBackground}
+                    borderColor={colorOutlineVariant}
+                    borderRadius={20}
+                    borderWidth={1}
+                    col={1}
+                    color={colorOnBackground}
+                    fontSize={13}
+                    height={40}
+                    isUserInteractionEnabled={false}
+                    text={Math.round(floatZoom * 10) / 10 + 'x'}
+                    textAlignment="center"
+                    verticalTextAlignment="center"
+                    width={40}
+                    use:counterRotate />
+            </gridlayout>
+        </stacklayout>
 
         <gridlayout columns="*,auto,*" ios:paddingBottom={30} android:marginBottom={30 + $windowInset.bottom} paddingTop={10} row={2} visibility={QRCodeOnly ? 'collapsed' : 'visible'}>
             <stacklayout horizontalAlignment="left" marginLeft={16} orientation="horizontal" verticalAlignment="center">
-                {#if !onlyForOCR}
-                    <uibutton
-                        class="overlayIconButton"
-                        accessibilityLabel={lc('batch_mode')}
-                        color="white"
-                        height={44}
-                        margin={4}
-                        variant={batchMode ? activeButtonVariant : overlayButtonVariant}
-                        width={44}
-                        {...{ src: appIcon(batchMode ? 'batch' : 'image') }}
-                        on:tap={toggleBatchMode}
-                        use:counterRotate />
-                {/if}
-                <gridlayout height={48} margin={4} visibility={lastPage?.imagePath ? 'visible' : 'collapsed'} width={48} use:counterRotate>
+                <gridlayout height={48} margin={4} visibility={lastPage?.imagePath ? 'visible' : 'collapsed'} width={48} on:tap={finishScanning} use:counterRotate>
                     <image
                         borderColor="white"
                         borderRadius={8}
@@ -845,7 +861,14 @@
                 </gridlayout>
             </stacklayout>
 
-            <gridlayout col={1} height={70} horizontalAlignment="center" opacity={takingPicture ? 0.6 : 1} verticalAlignment="center" width={70}>
+            <gridlayout
+                col={1}
+                height={70}
+                horizontalAlignment="center"
+                opacity={takingPicture ? 0.6 : 1}
+                verticalAlignment="center"
+                visibility={!onClose && !batchMode && nbPages && retake < 0 ? 'hidden' : 'visible'}
+                width={70}>
                 <canvasView bind:this={takPictureBtnCanvas} class:infinite-rotate={autoScan} on:draw={drawTakePictureBtnBorder}> </canvasView>
                 <gridlayout
                     backgroundColor="white"
@@ -860,7 +883,7 @@
 
             <uibutton
                 class="overlayIconButton"
-                accessibilityLabel={lc('finish')}
+                accessibilityLabel={lc(batchMode && retake < 0 ? 'finish_scanning' : 'review_scan')}
                 col={2}
                 color="white"
                 height={56}
@@ -871,8 +894,21 @@
                 visibility={nbPages > 0 ? 'visible' : 'hidden'}
                 width={56}
                 {...{ src: appIcon('check') }}
-                on:tap={() => saveCurrentDocument()}
+                on:tap={finishScanning}
                 use:counterRotate />
         </gridlayout>
+        {#if reviewing}
+            <gridlayout backgroundColor={$colors.colorBackground} rowSpan={3}>
+                <CameraReview
+                    back={() => returnToCamera()}
+                    cancel={cancelScan}
+                    retake={() => returnToCamera(true)}
+                    save={saveCurrentDocument}
+                    saving={saveCalled || confirming}
+                    bind:pages={pagesToAdd}
+                    bind:index={reviewIndex}
+                    bind:editing />
+            </gridlayout>
+        {/if}
     </gridlayout>
 </page>

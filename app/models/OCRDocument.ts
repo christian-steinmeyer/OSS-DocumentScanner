@@ -1,5 +1,5 @@
 import SqlQuery from '@akylas/kiss-orm/dist/Queries/SqlQuery';
-import { ApplicationSettings, File, ImageSource, Observable, ObservableArray, path } from '@nativescript/core';
+import { ApplicationSettings, File, Folder, ImageSource, Observable, ObservableArray, path } from '@nativescript/core';
 import { isString } from '@nativescript/core/utils';
 import { doInBatch } from '@shared/utils/batch';
 import { ColorPaletteData, OCRData, QRCodeData, Quad, Quads, cropDocumentFromFile, ocrDocumentFromFile } from 'plugin-nativeprocessor';
@@ -284,6 +284,138 @@ export class OCRDocument extends Observable implements Document {
         return addedPage;
     }
 
+    private static async preparePage(data: PageData, docId: string, pageId: string, docData: Folder, imageExportSettings: ReturnType<typeof getImageExportSettings>) {
+        const { id, image, imagePath, sourceImage, sourceImagePath, ...pageData } = data;
+        const pageFileData = docData.getFolder(pageId);
+        const attributes = { ...pageData, id: pageId, document_id: docId } as OCRPage;
+        DEV_LOG && console.log('add page', pageId, attributes.imagePath, imagePath, sourceImagePath, image, JSON.stringify(pageData));
+        let hasImage = false;
+        if (imagePath || image) {
+            attributes.imagePath = path.join(pageFileData.path, 'image' + '.' + imageExportSettings.imageFormat);
+            hasImage = true;
+        }
+        // if the same nothing to do, must be while syncing
+        if (imagePath && imagePath !== attributes.imagePath) {
+            const file = File.fromPath(imagePath);
+            await file.copy(attributes.imagePath);
+        } else if (image) {
+            const imageSource = new ImageSource(image);
+            await imageSource.saveToFileAsync(attributes.imagePath, imageExportSettings.imageFormat, imageExportSettings.imageQuality);
+        }
+        if (hasImage) {
+            attributes.size = File.fromPath(attributes.imagePath).size;
+        }
+        if (sourceImage) {
+            const now = new Date();
+            const baseName =
+                now.getFullYear().toFixed() +
+                now.getMonth().toFixed().padStart(2, '0') +
+                now.getDate().toFixed().padStart(2, '0') +
+                now.getHours().toFixed().padStart(2, '0') +
+                now.getMinutes().toFixed().padStart(2, '0') +
+                now.getSeconds().toFixed().padStart(2, '0') +
+                '.' +
+                imageExportSettings.imageFormat;
+            // }
+            const actualSourceImagePath = path.join(pageFileData.path, baseName);
+
+            const imageSource = new ImageSource(sourceImage);
+            await imageSource.saveToFileAsync(actualSourceImagePath, imageExportSettings.imageFormat, imageExportSettings.imageQuality);
+            attributes.sourceImagePath = actualSourceImagePath;
+        } else if (sourceImagePath) {
+            let baseName = sourceImagePath
+                .replace(/%252F/g, SEPARATOR) // for Android content:// paths
+                .replace(/%2F/g, SEPARATOR) // for Android SAF paths
+                .split(SEPARATOR)
+                .pop()
+                .replace(/%[a-zA-Z\d]{2}/, '');
+            if (!baseName.endsWith(imageExportSettings.imageFormat)) {
+                baseName += '.' + imageExportSettings.imageFormat;
+            }
+            const actualSourceImagePath = path.join(pageFileData.path, baseName);
+            // if the same nothing to do, must be while syncing
+            if (actualSourceImagePath !== sourceImagePath) {
+                // the original lives outside the page folder: this is a new capture/import
+                if (keepOriginalImages()) {
+                    attributes.sourceImagePath = actualSourceImagePath;
+                    const file = File.fromPath(sourceImagePath);
+                    await file.copy(actualSourceImagePath);
+                }
+            } else {
+                attributes.sourceImagePath = actualSourceImagePath;
+            }
+        }
+        attributes.sourceSize = getFileSize(attributes.sourceImagePath);
+        return attributes;
+    }
+
+    // Only the camera uses this boundary. File copies finish before the SQLite transaction,
+    // and neither the live page collection nor sync listeners see uncommitted changes.
+    static async saveCameraDraft(draft: PageData[], original?: OCRDocument, folder?: DocFolder) {
+        const date = Date.now();
+        const docId = original?.id || String(date);
+        const dir = documentsService.dataFolder.getFolder(docId);
+        const settings = getImageExportSettings();
+        const ids = draft.map((_, i) => date + '_' + i);
+        if (!draft.length || ids.some((id) => Folder.exists(path.join(dir.path, id)))) {
+            throw new Error('Cannot allocate scan pages');
+        }
+        let saved: OCRDocument;
+        let added: OCRPage[];
+        try {
+            const files = await doInBatch(draft, (page, i) => OCRDocument.preparePage(page, docId, ids[i], dir, settings));
+            if (files.some((page) => !page.size)) throw new Error('Could not copy scan image');
+            await documentsService.db.db.transaction(async () => {
+                if (original) {
+                    saved = new OCRDocument(docId);
+                    saved.pages = original.pages.slice();
+                } else {
+                    const name = getFormatedDateForFilename(date, ApplicationSettings.getString(SETTINGS_DOCUMENT_NAME_FORMAT, DOCUMENT_NAME_FORMAT), false);
+                    saved = await documentsService.documentRepository.createDocument({ id: docId, name } as Document);
+                    if (folder) {
+                        await documentsService.db.query(sql`INSERT INTO DocumentsFolders (document_id, folder_id) VALUES (${docId}, ${folder.id})`);
+                        saved.folders = [folder.id];
+                    }
+                }
+                added = await doInBatch(files, (file) => documentsService.pageRepository.createPage(file, documentsService.dataFolder.path));
+                saved.pages.push(...added);
+                await saved.save({}, !!original, false);
+            });
+        } catch (error) {
+            // Remove only this attempt's copies. The camera still owns the temporary sources.
+            await Promise.allSettled(ids.map(async (id) => dir.getFolder(id).remove()));
+            throw error;
+        }
+
+        // A listener failure after commit must never turn into a second insert on retry.
+        const publish = (callback: () => void) => {
+            try {
+                callback();
+            } catch (error) {
+                console.error(error);
+            }
+        };
+        if (original) {
+            original.pages.push(...added);
+            original.pagesOrder = saved.pagesOrder;
+            original.modifiedDate = saved.modifiedDate;
+            original._synced = saved._synced;
+            publish(() => original.#observables?.push(...added));
+            publish(() => documentsService.notify({ eventName: EVENT_DOCUMENT_PAGES_ADDED, pages: added, doc: original } as DocumentPagesAddedEventData));
+            publish(() =>
+                documentsService.notify({
+                    eventName: EVENT_DOCUMENT_UPDATED,
+                    doc: original,
+                    updateModifiedDate: true,
+                    changedProps: new Set(['pagesOrder', 'modifiedDate'])
+                } as DocumentUpdatedEventData)
+            );
+        } else {
+            publish(() => documentsService.notify({ eventName: EVENT_DOCUMENT_ADDED, doc: saved, folder, shouldFocus: true } as DocumentAddedEventData));
+        }
+        return original || saved;
+    }
+
     async addPages(pagesData?: PageData[], notify = true, createIfNotExisting = false) {
         const dataFolderPath = documentsService.dataFolder.path;
         DEV_LOG && console.log('addPages', dataFolderPath, JSON.stringify(pagesData));
@@ -295,70 +427,10 @@ export class OCRDocument extends Observable implements Document {
             // a page created for a code only (no image yet) receives the first new image instead of staying empty
             const pageToFill = canFillFirstPage(this.pages?.[0], pagesData[0]) ? this.pages[0] : null;
             const pages = await doInBatch(pagesData, async (data, index) => {
-                const { id, image, imagePath, sourceImage, sourceImagePath, ...pageData } = data;
+                const { id } = data;
                 const fillPage = index === 0 ? pageToFill : null;
                 const pageId = id || fillPage?.id || pageStartId + '_' + index;
-                // const page = new OCRPage(pageId, docId);
-                const pageFileData = docData.getFolder(pageId);
-                const attributes = { ...pageData, id: pageId, document_id: docId } as OCRPage;
-                DEV_LOG && console.log('add page', pageId, attributes.imagePath, imagePath, sourceImagePath, image, JSON.stringify(pageData));
-                let hasImage = false;
-                if (imagePath || image) {
-                    attributes.imagePath = path.join(pageFileData.path, 'image' + '.' + imageExportSettings.imageFormat);
-                    hasImage = true;
-                }
-                // if the same nothing to do, must be while syncing
-                if (imagePath && imagePath !== attributes.imagePath) {
-                    const file = File.fromPath(imagePath);
-                    await file.copy(attributes.imagePath);
-                } else if (image) {
-                    const imageSource = new ImageSource(image);
-                    await imageSource.saveToFileAsync(attributes.imagePath, imageExportSettings.imageFormat, imageExportSettings.imageQuality);
-                }
-                if (hasImage) {
-                    attributes.size = File.fromPath(attributes.imagePath).size;
-                }
-                if (sourceImage) {
-                    const now = new Date();
-                    const baseName =
-                        now.getFullYear().toFixed() +
-                        now.getMonth().toFixed().padStart(2, '0') +
-                        now.getDate().toFixed().padStart(2, '0') +
-                        now.getHours().toFixed().padStart(2, '0') +
-                        now.getMinutes().toFixed().padStart(2, '0') +
-                        now.getSeconds().toFixed().padStart(2, '0') +
-                        '.' +
-                        imageExportSettings.imageFormat;
-                    // }
-                    const actualSourceImagePath = path.join(pageFileData.path, baseName);
-
-                    const imageSource = new ImageSource(sourceImage);
-                    await imageSource.saveToFileAsync(actualSourceImagePath, imageExportSettings.imageFormat, imageExportSettings.imageQuality);
-                    attributes.sourceImagePath = actualSourceImagePath;
-                } else if (sourceImagePath) {
-                    let baseName = sourceImagePath
-                        .replace(/%252F/g, SEPARATOR) // for Android content:// paths
-                        .replace(/%2F/g, SEPARATOR) // for Android SAF paths
-                        .split(SEPARATOR)
-                        .pop()
-                        .replace(/%[a-zA-Z\d]{2}/, '');
-                    if (!baseName.endsWith(imageExportSettings.imageFormat)) {
-                        baseName += '.' + imageExportSettings.imageFormat;
-                    }
-                    const actualSourceImagePath = path.join(pageFileData.path, baseName);
-                    // if the same nothing to do, must be while syncing
-                    if (actualSourceImagePath !== sourceImagePath) {
-                        // the original lives outside the page folder: this is a new capture/import
-                        if (keepOriginalImages()) {
-                            attributes.sourceImagePath = actualSourceImagePath;
-                            const file = File.fromPath(sourceImagePath);
-                            await file.copy(actualSourceImagePath);
-                        }
-                    } else {
-                        attributes.sourceImagePath = actualSourceImagePath;
-                    }
-                }
-                attributes.sourceSize = getFileSize(attributes.sourceImagePath);
+                const attributes = await OCRDocument.preparePage(data, docId, pageId, docData, imageExportSettings);
                 if (fillPage) {
                     return documentsService.pageRepository.fillPage(fillPage, attributes, dataFolderPath);
                 }

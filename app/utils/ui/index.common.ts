@@ -1930,11 +1930,15 @@ export async function processCameraImage({
     onAfterModalImport,
     onBeforeModalImport,
     onlyForOCR = false,
-    pagesToAdd
+    pagesToAdd,
+    separateCrops = false,
+    singlePage = false
 }: {
     imagePath: string;
     fileName?: string;
     autoScan?: boolean;
+    singlePage?: boolean;
+    separateCrops?: boolean;
     onlyForOCR?: boolean;
     onBeforeModalImport?: Function;
     onAfterModalImport?: Function;
@@ -1959,6 +1963,7 @@ export async function processCameraImage({
         quads = await getJSONDocumentCornersFromFile(imagePath, { resizeThreshold: previewResizeThreshold * 1.5, areaScaleMinFactor });
         DEV_LOG && console.log('processCameraImage got quads', Date.now() - start, 'ms');
     }
+    if (singlePage && quads?.length) quads = quads.slice(0, 1);
     if (cropEnabled && (quads.length === 0 || alwaysPromptForCrop)) {
         let width = imageWidth;
         let height = imageHeight;
@@ -2007,7 +2012,19 @@ export async function processCameraImage({
         return { sourceImagePath: imagePath, fileName, imageWidth, imageHeight, imageRotation, quads };
     }
     if (!cropEnabled || quads?.length) {
-        await addCurrentImageToDocument({ sourceImagePath: imagePath, fileName, imageWidth, imageHeight, imageRotation, quads, pagesToAdd });
+        // Native croppers reuse an explicit file name for every rectangle.
+        const crops = separateCrops && quads?.length > 1 ? quads.map((quad) => [quad]) : [quads];
+        for (const [index, regions] of crops.entries()) {
+            await addCurrentImageToDocument({
+                sourceImagePath: imagePath,
+                fileName: crops.length > 1 ? index + '_' + fileName : fileName,
+                imageWidth,
+                imageHeight,
+                imageRotation,
+                quads: regions,
+                pagesToAdd
+            });
+        }
         return true;
     }
     showSnack({ message: lc('no_document_found') });
@@ -2117,7 +2134,8 @@ export async function importImageFromCamera({
         fullscreen: true,
         props: {
             folder,
-            document
+            document,
+            modalCamera: true
         }
     });
     if (document) {

@@ -7,7 +7,7 @@
     import { alert, confirm } from '@nativescript-community/ui-dialogs';
     import { TextField, TextFieldProperties } from '@nativescript-community/ui-textfield';
     import { TextView } from '@nativescript-community/ui-textview';
-    import { ApplicationSettings, File, ScrollView, StackLayout, knownFolders, path } from '@nativescript/core';
+    import { ApplicationSettings, Dialogs, File, ScrollView, StackLayout, knownFolders, path } from '@nativescript/core';
     import { presentInAppSponsorBottomsheet } from '@shared/utils/inapp-purchase';
     import { Sentry, startSentry, stopSentry } from '@shared/utils/sentry';
     import { showError } from '@shared/utils/showError';
@@ -19,6 +19,7 @@
     import { backupWorkerService } from '~/services/backupWorker';
     import { DocumentsService, documentsService } from '~/services/documents';
     import { securityService } from '~/services/security';
+    import { defaultCameraMode, setDefaultCameraMode } from '~/utils/cameraDraft';
     import {
         ALWAYS_PROMPT_CROP_EDIT,
         AUTO_SCAN_DELAY,
@@ -208,6 +209,22 @@
             case 'camera':
                 return [
                     ...(__ANDROID__ ? [switchItem('use_system_camera', USE_SYSTEM_CAMERA, lc('use_system_camera'), lc('use_system_camera_desc'))] : []),
+                    {
+                        key: 'batchMode',
+                        title: lc('default_camera_mode'),
+                        description: lc(defaultCameraMode()),
+                        onTap: async (item) => {
+                            const choice = await Dialogs.action({
+                                title: item.title,
+                                actions: [lc('single_page'), lc('multi_page')],
+                                cancelButtonText: lc('cancel')
+                            });
+                            if (choice === lc('cancel') || !choice) return;
+                            setDefaultCameraMode(choice === lc('multi_page') ? 'multi_page' : 'single_page');
+                            item.description = lc(defaultCameraMode());
+                            return true;
+                        }
+                    },
                     switchItem(SETTINGS_START_ON_CAM, START_ON_CAM, lc('start_app_on_cam'), lc('start_app_on_cam_desc')),
                     switchItem(SETTINGS_FONT_CAM_MIRRORED, DEFAULT_FONT_CAM_MIRRORED, lc('front_cam_mirrored'), lc('front_cam_mirrored_desc'))
                 ];
